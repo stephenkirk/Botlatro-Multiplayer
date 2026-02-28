@@ -1,20 +1,13 @@
 import {
   addIsDecayToUsers,
   applyDecayToUsers,
-  getActiveQueues,
-  getCurrentEloRangeForUser,
-  getQueueSettings,
   getSettings,
-  getUserPriorityQueueId,
   getUserQueues,
-  getUsersInQueue,
   partyUtils,
-  ratingUtils,
   removeIsDecayFromUsers,
   removeUserFromQueue,
-  updateCurrentEloRangeForUser,
 } from './queryDB'
-import { createMatch, timeSpentInQueue } from './queueHelpers'
+import { createMatch } from './queueHelpers'
 import { updateMatchCountChannel } from './matchHelpers'
 import { pool } from '../db'
 import * as fs from 'fs'
@@ -73,24 +66,61 @@ export async function incrementEloCronJobAllQueues() {
 
     isRunning = true
     try {
-      // get all active queues
-      const activeQueues = await getActiveQueues()
+      // Fetch all queued users with their queue settings in a single query
+      // instead of N+1 individual queries per user
+      const allCandidates = await pool.query(`
+        SELECT
+          u.user_id,
+          u.queue_id,
+          u.elo,
+          u.current_elo_range,
+          u.queue_join_time,
+          q.elo_search_increment,
+          q.elo_search_start,
+          q.instaqueue_min,
+          q.instaqueue_max
+        FROM queue_users u
+        JOIN queues q ON u.queue_id = q.id
+        WHERE u.queue_join_time IS NOT NULL
+          AND q.locked = false
+          AND u.elo IS NOT NULL
+      `)
 
-      for (const queue of activeQueues) {
-        const queueSettings = await getQueueSettings(queue.id, [
-          'elo_search_increment',
-          'elo_search_speed',
-          'elo_search_start',
-          'instaqueue_min',
-          'instaqueue_max',
-        ])
-        const increment = queueSettings.elo_search_increment || 1
-        const start = queueSettings.elo_search_start || 0
-        const instaqueueMin = queueSettings.instaqueue_min
-        const instaqueueMax = queueSettings.instaqueue_max
+      if (allCandidates.rowCount === 0) return
 
-        let usersInQueue = await getUsersInQueue(queue.id)
-        // if (usersInQueue.length <= 1) continue
+      // Group rows by queue and extract settings
+      const queueGroups: Record<
+        number,
+        {
+          increment: number
+          start: number
+          instaqueueMin: number
+          instaqueueMax: number
+          rows: typeof allCandidates.rows
+        }
+      > = {}
+
+      for (const row of allCandidates.rows) {
+        if (!queueGroups[row.queue_id]) {
+          queueGroups[row.queue_id] = {
+            increment: row.elo_search_increment || 1,
+            start: row.elo_search_start || 0,
+            instaqueueMin: row.instaqueue_min,
+            instaqueueMax: row.instaqueue_max,
+            rows: [],
+          }
+        }
+        queueGroups[row.queue_id].rows.push(row)
+      }
+
+      // Collect all elo range updates for a single bulk UPDATE
+      const bulkUserIds: string[] = []
+      const bulkQueueIds: number[] = []
+      const bulkNewRanges: number[] = []
+
+      for (const [queueIdStr, group] of Object.entries(queueGroups)) {
+        const queueId = parseInt(queueIdStr)
+        const { increment, start, instaqueueMin, instaqueueMax, rows } = group
 
         const candidates: {
           range: number
@@ -101,24 +131,24 @@ export async function incrementEloCronJobAllQueues() {
           timeInQueue: string
         }[] = []
 
-        for (const userId of usersInQueue) {
-          const elo = await ratingUtils.getPlayerElo(userId, queue.id)
-          if (elo === null) continue
-          const userTimeSpent = await timeSpentInQueue(userId, queue.id)
-          if (userTimeSpent === null) continue
-          const userPriorityQueueId = null // Temporary
-
-          const currentRange = await getCurrentEloRangeForUser(userId, queue.id)
+        for (const row of rows) {
+          const currentRange = row.current_elo_range || 0
           const newRange = (currentRange ?? start) + increment
-          await updateCurrentEloRangeForUser(userId, queue.id, newRange)
+
+          bulkUserIds.push(row.user_id)
+          bulkQueueIds.push(queueId)
+          bulkNewRanges.push(newRange)
+
+          const joinTime = new Date(row.queue_join_time)
+          const timeSpent = Math.floor(joinTime.getTime() / 1000)
 
           candidates.push({
             range: newRange,
-            userId,
-            elo,
-            queueId: queue.id,
-            priorityQueueId: userPriorityQueueId,
-            timeInQueue: userTimeSpent,
+            userId: row.user_id,
+            elo: row.elo,
+            queueId,
+            priorityQueueId: null,
+            timeInQueue: `<t:${timeSpent}:R>`,
           })
         }
 
@@ -199,6 +229,17 @@ export async function incrementEloCronJobAllQueues() {
           await createMatch(matchupUsers, bestPair[0].queueId)
           break // Only one match per tick
         }
+      }
+
+      // Bulk update all elo ranges in a single query
+      if (bulkUserIds.length > 0) {
+        await pool.query(
+          `UPDATE queue_users
+           SET current_elo_range = data.new_range
+           FROM unnest($1::varchar[], $2::int[], $3::numeric[]) AS data(user_id, queue_id, new_range)
+           WHERE queue_users.user_id = data.user_id AND queue_users.queue_id = data.queue_id`,
+          [bulkUserIds, bulkQueueIds, bulkNewRanges],
+        )
       }
     } catch (err) {
       console.error('Error in global matchmaking:', err)
